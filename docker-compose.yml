@@ -1,0 +1,105 @@
+version: "3.8"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Сети
+#   frontend   (172.28.0.0/24) — принимает запросы от "пользователя" (curl)
+#   proxy_net  (172.29.0.0/24) — внутренняя сеть nginx↔nginx и nginx↔app
+#
+# Только proxy_net считается доверенной. Трафик от пользователя приходит
+# через frontend (172.28.0.1 — docker-gateway), который НЕ входит в
+# доверенный диапазон → любой X-Forwarded-For от пользователя отбрасывается.
+# Трафик между nginx-контейнерами идёт через proxy_net → доверен.
+# ─────────────────────────────────────────────────────────────────────────────
+
+networks:
+  frontend:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+  proxy_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24
+
+services:
+
+  # ── nginx1 ─────────────────────────────────────────────────────────────────
+  # Порт 8081. Маршруты:
+  #   /          → app         (1 hop)
+  #   /via2/     → nginx2      (2 hops: nginx1 → nginx2 → app)
+  #   /via23/    → nginx2/via3 (3 hops: nginx1 → nginx2 → nginx3 → app)
+  nginx1:
+    image: nginx:alpine
+    container_name: xff_nginx1
+    ports:
+      - "8084:80"
+    volumes:
+      - ./nginx/00_shared.conf:/etc/nginx/conf.d/00_shared.conf:ro
+      - ./nginx/nginx1.conf:/etc/nginx/conf.d/10_server.conf:ro
+    networks:
+      frontend:
+        ipv4_address: 172.28.0.11
+      proxy_net:
+        ipv4_address: 172.29.0.11
+
+  # ── nginx2 ─────────────────────────────────────────────────────────────────
+  # Порт 8082. Маршруты:
+  #   /          → app         (1 hop)
+  #   /via3/     → nginx3      (2 hops: nginx2 → nginx3 → app)
+  nginx2:
+    image: nginx:alpine
+    container_name: xff_nginx2
+    ports:
+      - "8085:80"
+    volumes:
+      - ./nginx/00_shared.conf:/etc/nginx/conf.d/00_shared.conf:ro
+      - ./nginx/nginx2.conf:/etc/nginx/conf.d/10_server.conf:ro
+    networks:
+      frontend:
+        ipv4_address: 172.28.0.12
+      proxy_net:
+        ipv4_address: 172.29.0.12
+
+  # ── nginx3 ─────────────────────────────────────────────────────────────────
+  # Без внешнего порта — доступен только из proxy_net.
+  # Маршрут: / → app
+  nginx3:
+    image: nginx:alpine
+    container_name: xff_nginx3
+    volumes:
+      - ./nginx/00_shared.conf:/etc/nginx/conf.d/00_shared.conf:ro
+      - ./nginx/nginx3.conf:/etc/nginx/conf.d/10_server.conf:ro
+    networks:
+      proxy_net:
+        ipv4_address: 172.29.0.13
+
+  # ── app ────────────────────────────────────────────────────────────────────
+  # Простой Python HTTP-сервер, выводит X-Forwarded-For и REMOTE_ADDR.
+  app:
+    build: ./app
+    container_name: xff_app
+    networks:
+      proxy_net:
+        ipv4_address: 172.29.0.20
+
+  # ── client ─────────────────────────────────────────────────────────────────
+  # Имитирует внешнего пользователя. Подключён ТОЛЬКО к frontend-сети.
+  # Фиксированный IP 172.28.0.50 — именно он будет виден в X-Forwarded-For
+  # как "IP пользователя", а не docker-gateway.
+  # Запускает test.sh и завершается (profile: test — запускается вручную).
+  client:
+    image: alpine/curl:latest
+    container_name: xff_client
+    volumes:
+      - ./client/test.sh:/test.sh:ro
+    networks:
+      frontend:
+        ipv4_address: 172.28.0.50
+    depends_on:
+      - nginx1
+      - nginx2
+      - app
+    entrypoint: ["sh", "/test.sh"]
+    profiles: ["test"]
